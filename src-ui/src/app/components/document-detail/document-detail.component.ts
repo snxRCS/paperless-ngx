@@ -144,6 +144,7 @@ import { DocumentNotesComponent } from '../document-notes/document-notes.compone
 import { ComponentWithPermissions } from '../with-permissions/with-permissions.component'
 import { DocumentBarcodesComponent } from './document-barcodes/document-barcodes.component'
 import { DocumentHistoryComponent } from './document-history/document-history.component'
+import { DocumentRevisionsComponent } from './document-revisions/document-revisions.component'
 import { DocumentVersionDropdownComponent } from './document-version-dropdown/document-version-dropdown.component'
 import { MetadataCollapseComponent } from './metadata-collapse/metadata-collapse.component'
 
@@ -156,6 +157,7 @@ enum DocumentDetailNavIDs {
   Permissions = 6,
   History = 7,
   Duplicates = 8,
+  Revisions = 9,
 }
 
 enum ContentRenderType {
@@ -181,6 +183,7 @@ interface IncomingDocumentUpdate {
     CustomFieldsDropdownComponent,
     DocumentNotesComponent,
     DocumentHistoryComponent,
+    DocumentRevisionsComponent,
     CheckComponent,
     DateComponent,
     DocumentLinkComponent,
@@ -1919,6 +1922,17 @@ export class DocumentDetailComponent
     )
   }
 
+  get revisionsEnabled(): boolean {
+    return !!this.settings.get(SETTINGS_KEYS.REVISIONS_ENABLED)
+  }
+
+  onRevisionDocumentChanged(): void {
+    if (!this.documentId()) return
+    this.docChangeNotifier.next(this.documentId())
+    this.loadDocument(this.documentId(), true)
+    this.savedViewService.maybeRefreshDocumentCounts()
+  }
+
   notesUpdated(notes: DocumentNote[]) {
     this.document().notes = notes
     this.openDocumentService.refreshDocument(this.documentId())
@@ -1951,7 +1965,18 @@ export class DocumentDetailComponent
     return !this.document() || this.userCanEditDoc(doc)
   }
 
-  private userCanEditDoc(doc: Document): boolean {
+  get userCanChangeRevisions(): boolean {
+    let doc: Document = { ...this.document() }
+    if (
+      this.document() &&
+      this.store?.value.permissions_form?.hasOwnProperty('owner')
+    ) {
+      doc.owner = this.store.value.permissions_form.owner
+    }
+    return !this.document() || this.userHasChangePerm(doc)
+  }
+
+  private userHasChangePerm(doc: Document): boolean {
     return (
       this.permissionsService.currentUserCan(
         PermissionAction.Change,
@@ -1962,6 +1987,10 @@ export class DocumentDetailComponent
         doc
       )
     )
+  }
+
+  private userCanEditDoc(doc: Document): boolean {
+    return !doc?.revision_locked && this.userHasChangePerm(doc)
   }
 
   get userCanAdd(): boolean {

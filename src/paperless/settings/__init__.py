@@ -1078,6 +1078,8 @@ if AUDIT_LOG_ENABLED:
     INSTALLED_APPS.append("auditlog")
     MIDDLEWARE.append("auditlog.middleware.AuditlogMiddleware")
 
+REVISIONS_ENABLED = get_bool_from_env("PAPERLESS_REVISIONS_ENABLED", "true")
+
 
 # List dates that should be ignored when trying to parse date from document text
 IGNORE_DATES: set[datetime.date] = set()

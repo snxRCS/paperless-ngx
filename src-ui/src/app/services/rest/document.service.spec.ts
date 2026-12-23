@@ -609,6 +609,74 @@ describe(`DocumentService`, () => {
     expect(req.request.body).toEqual({ template: 3, from_webui: true })
     req.flush({ result: 'OK', task_id: 'zone-ocr-2' })
   })
+
+  it('should call appropriate api endpoints for document revisions', () => {
+    const docId = documents[0].id
+
+    subscription = service.getRevisions(docId).subscribe()
+    let req = httpTestingController.expectOne(
+      `${environment.apiBaseUrl}${endpoint}/${docId}/revisions/`
+    )
+    expect(req.request.method).toEqual('GET')
+    req.flush([])
+
+    subscription = service.createRevision(docId, 'Checkpoint', true).subscribe()
+    req = httpTestingController.expectOne(
+      `${environment.apiBaseUrl}${endpoint}/${docId}/revisions/`
+    )
+    expect(req.request.method).toEqual('POST')
+    expect(req.request.body).toEqual({ comment: 'Checkpoint', lock: true })
+    req.flush({})
+
+    subscription = service.diffRevisions(docId, 1, 2).subscribe()
+    req = httpTestingController.expectOne(
+      `${environment.apiBaseUrl}${endpoint}/${docId}/revisions/diff/?from=1&to=2`
+    )
+    expect(req.request.method).toEqual('GET')
+    req.flush({})
+
+    subscription = service.verifyRevisions(docId).subscribe()
+    req = httpTestingController.expectOne(
+      `${environment.apiBaseUrl}${endpoint}/${docId}/revisions/verify/`
+    )
+    expect(req.request.method).toEqual('GET')
+    req.flush({ valid: true })
+
+    subscription = service.lockRevision(docId, 1).subscribe()
+    req = httpTestingController.expectOne(
+      `${environment.apiBaseUrl}${endpoint}/${docId}/revisions/1/lock/`
+    )
+    expect(req.request.method).toEqual('POST')
+    req.flush({})
+
+    subscription = service
+      .restoreRevision(docId, 1, { comment: 'Revert' })
+      .subscribe()
+    req = httpTestingController.expectOne(
+      `${environment.apiBaseUrl}${endpoint}/${docId}/revisions/1/restore/`
+    )
+    expect(req.request.method).toEqual('POST')
+    expect(req.request.body).toEqual({ comment: 'Revert' })
+    req.flush({ revision: {}, warnings: [] })
+
+    subscription = service.lockDocumentRevisions(docId, 'Freeze').subscribe()
+    req = httpTestingController.expectOne(
+      `${environment.apiBaseUrl}${endpoint}/${docId}/revisions/lock/`
+    )
+    expect(req.request.method).toEqual('POST')
+    expect(req.request.body).toEqual({ comment: 'Freeze' })
+    req.flush({})
+
+    subscription = service
+      .unlockDocumentRevisions(docId, 'Correction')
+      .subscribe()
+    req = httpTestingController.expectOne(
+      `${environment.apiBaseUrl}${endpoint}/${docId}/revisions/unlock/`
+    )
+    expect(req.request.method).toEqual('POST')
+    expect(req.request.body).toEqual({ comment: 'Correction' })
+    req.flush({ revision_locked: false })
+  })
 })
 
 it('should construct sort fields respecting permissions', () => {

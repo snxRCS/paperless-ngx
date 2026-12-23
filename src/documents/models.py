@@ -1,4 +1,6 @@
 import datetime
+import hashlib
+import json
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -398,6 +400,15 @@ class Document(SoftDeleteModel, ModelWithOwner):  # type: ignore[django-manager-
         blank=True,
         null=True,
         help_text=_("Optional short label for a document version."),
+    )
+
+    revision_locked = models.BooleanField(
+        _("revision locked"),
+        default=False,
+        db_index=True,
+        help_text=_(
+            "Whether this document is locked against modifications and deletion.",
+        ),
     )
 
     class Meta:
@@ -2470,3 +2481,203 @@ class OcrTemplateZone(models.Model):
 
     def __str__(self) -> str:  # pragma: no cover
         return f"{self.template.name} -> {self.name}"
+
+
+class DocumentRevision(models.Model):
+    """
+    Immutable, hash-chained snapshot of a root document's metadata, OCR text,
+    and active file version at a given point in time.
+    """
+
+    class ChangeType(models.TextChoices):
+        INITIAL = ("initial", _("Initial"))
+        METADATA = ("metadata", _("Metadata updated"))
+        CONTENT = ("content", _("Content updated"))
+        FILE_VERSION = ("file_version", _("File version updated"))
+        MANUAL = ("manual", _("Manual checkpoint"))
+        RESTORE = ("restore", _("Restored"))
+        SEAL = ("seal", _("Sealed"))
+
+    IMMUTABLE_LOCK_ONLY_FIELDS: Final[frozenset[str]] = frozenset(
+        {"is_locked", "locked_at", "locked_by"},
+    )
+
+    document = models.ForeignKey(
+        Document,
+        on_delete=models.CASCADE,
+        related_name="revisions",
+        verbose_name=_("document"),
+    )
+
+    file_version = models.ForeignKey(
+        Document,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="file_revisions",
+        verbose_name=_("file version"),
+    )
+
+    revision_number = models.PositiveIntegerField(
+        _("revision number"),
+        db_index=True,
+    )
+
+    parent_revision = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="child_revisions",
+        verbose_name=_("parent revision"),
+    )
+
+    restored_from_revision = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="restores",
+        verbose_name=_("restored from revision"),
+    )
+
+    change_type = models.CharField(
+        _("change type"),
+        max_length=32,
+        choices=ChangeType.choices,
+        default=ChangeType.MANUAL,
+    )
+
+    comment = models.CharField(
+        _("comment"),
+        max_length=512,
+        blank=True,
+        default="",
+    )
+
+    snapshot = models.JSONField(
+        _("snapshot"),
+        default=dict,
+    )
+
+    previous_hash = models.CharField(
+        _("previous hash"),
+        max_length=64,
+        blank=True,
+        default="",
+    )
+
+    revision_hash = models.CharField(
+        _("revision hash"),
+        max_length=64,
+        editable=False,
+        db_index=True,
+    )
+
+    is_locked = models.BooleanField(
+        _("is locked"),
+        default=False,
+        db_index=True,
+    )
+
+    locked_at = models.DateTimeField(
+        _("locked at"),
+        null=True,
+        blank=True,
+    )
+
+    locked_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="locked_document_revisions",
+        verbose_name=_("locked by"),
+    )
+
+    created_at = models.DateTimeField(
+        _("created at"),
+        default=timezone.now,
+        db_index=True,
+    )
+
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_document_revisions",
+        verbose_name=_("created by"),
+    )
+
+    class Meta:
+        ordering = ("-revision_number", "-id")
+        verbose_name = _("document revision")
+        verbose_name_plural = _("document revisions")
+        constraints = [
+            models.UniqueConstraint(
+                fields=["document", "revision_number"],
+                name="documents_documentrevision_doc_rev_num_uniq",
+            ),
+        ]
+
+    def __str__(self) -> str:  # pragma: no cover
+        return f"Document #{self.document_id} r{self.revision_number}"
+
+    def compute_hash(self) -> str:
+        created_at = self.created_at
+        if timezone.is_naive(created_at):
+            created_at = timezone.make_aware(created_at, datetime.UTC)
+        payload = {
+            "document_id": self.document_id,
+            "revision_number": self.revision_number,
+            "parent_revision_id": self.parent_revision_id,
+            "restored_from_revision_id": self.restored_from_revision_id,
+            "change_type": self.change_type,
+            "comment": self.comment,
+            "created_at": created_at.astimezone(datetime.UTC).isoformat(),
+            "created_by_id": self.created_by_id,
+            "previous_hash": self.previous_hash,
+            "snapshot": self.snapshot,
+        }
+        canonical = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        if self._state.adding:
+            if self.created_at is None:
+                self.created_at = timezone.now()
+            self.created_at = self.created_at.replace(microsecond=0)
+            if not self.revision_hash:
+                self.revision_hash = self.compute_hash()
+            super().save(*args, **kwargs)
+            return
+
+        update_fields = kwargs.get("update_fields")
+        if update_fields is None or not set(update_fields).issubset(
+            self.IMMUTABLE_LOCK_ONLY_FIELDS,
+        ):
+            raise ValidationError(
+                _("Document revisions are immutable and cannot be modified."),
+            )
+        # Never allow unlocking an already sealed revision via ORM.
+        if (
+            not self.is_locked
+            and DocumentRevision.objects.filter(pk=self.pk, is_locked=True).exists()
+        ):
+            raise ValidationError(
+                _("A locked document revision cannot be unlocked."),
+            )
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        if self.is_locked:
+            raise ValidationError(
+                _("A locked document revision cannot be deleted."),
+            )
+        return super().delete(*args, **kwargs)

@@ -1,5 +1,5 @@
 <pngx-page-header [title]="title()" [id]="documentId()">
-  <button type="button" class="btn btn-sm btn-outline-danger me-md-4" (click)="delete()" [disabled]="!userIsOwner" *pngxIfPermissions="{ action: PermissionAction.Delete, type: PermissionType.Document }" aria-label="Delete" i18n-aria-label>
+  <button type="button" class="btn btn-sm btn-outline-danger me-md-4" (click)="delete()" [disabled]="!userIsOwner || document()?.revision_locked" *pngxIfPermissions="{ action: PermissionAction.Delete, type: PermissionType.Document }" aria-label="Delete" i18n-aria-label>
     <pngx-bs-icon width="1.2em" height="1.2em" name="trash"></pngx-bs-icon><span class="d-none d-lg-inline ps-1" i18n>Delete</span>
   </button>
 
@@ -156,6 +156,13 @@
           </div>
         </ng-container>
       </div>
+
+      @if (document()?.revision_locked) {
+        <div class="alert alert-warning d-flex align-items-center gap-2 py-2 px-3 my-2 small" role="status">
+          <pngx-bs-icon name="file-earmark-lock" width="1em" height="1em"></pngx-bs-icon>
+          <span i18n>This document is revision-locked. Modifications and deletion are disabled until unlocked in the Revisions tab.</span>
+        </div>
+      }
 
       <ul ngbNav #nav="ngbNav" class="nav-underline flex-nowrap flex-md-wrap overflow-auto" (navChange)="onNavChange($event)" [activeId]="activeNavID()" (activeIdChange)="activeNavID.set($event)">
         <li [ngbNavItem]="DocumentDetailNavIDs.Details">
@@ -398,6 +405,23 @@
             <ng-template ngbNavContent>
               <div class="mb-3">
                 <pngx-document-history [documentId]="documentId()"></pngx-document-history>
+              </div>
+            </ng-template>
+          </li>
+        }
+
+        @if (revisionsEnabled) {
+          <li [ngbNavItem]="DocumentDetailNavIDs.Revisions">
+            <a ngbNavLink i18n>Revisions</a>
+            <ng-template ngbNavContent>
+              <div class="mb-3">
+                <pngx-document-revisions
+                  [documentId]="documentId()"
+                  [revisionLocked]="!!document()?.revision_locked"
+                  [canEdit]="userCanEdit"
+                  [canUnlock]="userIsOwner && userCanChangeRevisions"
+                  (documentChanged)="onRevisionDocumentChanged()"
+                ></pngx-document-revisions>
               </div>
             </ng-template>
           </li>

@@ -10,6 +10,13 @@ import {
   DocumentVersionInfo,
 } from 'src/app/data/document'
 import { DocumentMetadata } from 'src/app/data/document-metadata'
+import {
+  DocumentRevision,
+  DocumentRevisionDiff,
+  DocumentRevisionRestoreRequest,
+  DocumentRevisionRestoreResponse,
+  DocumentRevisionVerificationResult,
+} from 'src/app/data/document-revision'
 import { DocumentSuggestions } from 'src/app/data/document-suggestions'
 import { FilterRule } from 'src/app/data/filter-rule'
 import { OcrZoneRunResponse } from 'src/app/data/ocr-template'
@@ -489,6 +496,84 @@ export class DocumentService extends AbstractPaperlessService<Document> {
 
   getHistory(id: number): Observable<AuditLogEntry[]> {
     return this.http.get<AuditLogEntry[]>(this.getResourceUrl(id, 'history'))
+  }
+
+  getRevisions(id: number): Observable<DocumentRevision[]> {
+    return this.http.get<DocumentRevision[]>(
+      this.getResourceUrl(id, 'revisions')
+    )
+  }
+
+  createRevision(
+    id: number,
+    comment: string = '',
+    lock: boolean = false
+  ): Observable<DocumentRevision> {
+    return this.http.post<DocumentRevision>(
+      this.getResourceUrl(id, 'revisions'),
+      { comment, lock }
+    )
+  }
+
+  diffRevisions(
+    id: number,
+    fromRevisionId: number,
+    toRevisionId?: number
+  ): Observable<DocumentRevisionDiff> {
+    const params: { from: string; to?: string } = {
+      from: fromRevisionId.toString(),
+    }
+    if (toRevisionId) {
+      params.to = toRevisionId.toString()
+    }
+    return this.http.get<DocumentRevisionDiff>(
+      this.getResourceUrl(id, 'revisions/diff'),
+      { params }
+    )
+  }
+
+  verifyRevisions(id: number): Observable<DocumentRevisionVerificationResult> {
+    return this.http.get<DocumentRevisionVerificationResult>(
+      this.getResourceUrl(id, 'revisions/verify')
+    )
+  }
+
+  lockRevision(id: number, revisionId: number): Observable<DocumentRevision> {
+    return this.http.post<DocumentRevision>(
+      this.getResourceUrl(id, `revisions/${revisionId}/lock`),
+      {}
+    )
+  }
+
+  restoreRevision(
+    id: number,
+    revisionId: number,
+    request: DocumentRevisionRestoreRequest = {}
+  ): Observable<DocumentRevisionRestoreResponse> {
+    return this.http.post<DocumentRevisionRestoreResponse>(
+      this.getResourceUrl(id, `revisions/${revisionId}/restore`),
+      request
+    )
+  }
+
+  lockDocumentRevisions(
+    id: number,
+    comment: string = ''
+  ): Observable<DocumentRevision> {
+    return this.http.post<DocumentRevision>(
+      this.getResourceUrl(id, 'revisions/lock'),
+      { comment }
+    )
+  }
+
+  unlockDocumentRevisions(
+    id: number,
+    comment: string = ''
+  ): Observable<{ revision_locked: boolean }> {
+    return this.http.post<{ revision_locked: boolean }>(
+      this.getResourceUrl(id, 'revisions/unlock'),
+      { comment }
+    )
   }
 
   bulkDownload(

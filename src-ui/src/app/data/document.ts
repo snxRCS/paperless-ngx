@@ -161,9 +161,11 @@ export interface Document extends ObjectWithPermissions {
 
   duplicate_documents?: Document[]
 
-  // Versioning
+  // Versioning & Revisions
   root_document?: number
   versions?: DocumentVersionInfo[]
+  revision_locked?: boolean
+  revision_comment?: string
 
   // Frontend only
   __changedFields?: string[]

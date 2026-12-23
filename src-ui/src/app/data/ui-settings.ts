@@ -69,6 +69,7 @@ export const SETTINGS_KEYS = {
     'general-settings:notifications:consumer-failed',
   NOTES_ENABLED: 'general-settings:notes-enabled',
   AUDITLOG_ENABLED: 'general-settings:auditlog-enabled',
+  REVISIONS_ENABLED: 'general-settings:revisions-enabled',
   SLIM_SIDEBAR: 'general-settings:slim-sidebar',
   SIDEBAR_HIDDEN_ITEMS: 'general-settings:sidebar:hidden-items',
   ATTRIBUTES_SECTIONS_COLLAPSED:
@@ -213,6 +214,11 @@ export const SETTINGS: UiSetting[] = [
   },
   {
     key: SETTINGS_KEYS.AUDITLOG_ENABLED,
+    type: 'boolean',
+    default: true,
+  },
+  {
+    key: SETTINGS_KEYS.REVISIONS_ENABLED,
     type: 'boolean',
     default: true,
   },

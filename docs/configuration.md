@@ -1850,6 +1850,12 @@ assigns or creates tags if a properly formatted barcode is detected.
 
     Defaults to true.
 
+#### [`PAPERLESS_REVISIONS_ENABLED=<bool>`](#PAPERLESS_REVISIONS_ENABLED) {#PAPERLESS_REVISIONS_ENABLED}
+
+: Enables immutable, hash-chained document revisions (metadata snapshots, diffs, non-destructive restore, and revision locking).
+
+    Defaults to true.
+
 ## Collate Double-Sided Documents {#collate}
 
 #### [`PAPERLESS_CONSUMER_ENABLE_COLLATE_DOUBLE_SIDED=<bool>`](#PAPERLESS_CONSUMER_ENABLE_COLLATE_DOUBLE_SIDED) {#PAPERLESS_CONSUMER_ENABLE_COLLATE_DOUBLE_SIDED}

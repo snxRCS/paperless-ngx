@@ -35,6 +35,7 @@ from documents.models import CustomField
 from documents.models import CustomFieldInstance
 from documents.models import Document
 from documents.models import DocumentBarcode
+from documents.models import DocumentRevision
 from documents.models import DocumentType
 from documents.models import OcrTemplateZone
 from documents.models import StoragePath
@@ -50,6 +51,8 @@ from documents.plugins.base import NoSetupPluginMixin
 from documents.plugins.date_parsing import get_date_parser
 from documents.plugins.helpers import ProgressManager
 from documents.plugins.helpers import ProgressStatusOptions
+from documents.revisions import create_revision
+from documents.revisions import ensure_baseline_revision
 from documents.signals import document_consumption_finished
 from documents.signals import document_consumption_started
 from documents.signals import document_updated
@@ -272,6 +275,12 @@ class ConsumerPlugin(
     ) -> Document:
         self.log.debug("Saving record for updated version to database")
         root_doc_frozen = Document.objects.select_for_update().get(pk=root_doc.pk)
+        if root_doc_frozen.revision_locked:
+            self._fail(
+                ConsumerStatusShortMessage.FAILED,
+                f"Document {root_doc_frozen.pk} is revision-locked and cannot "
+                "receive new versions.",
+            )
         next_version_index = (
             Document.global_objects.filter(
                 root_document_id=root_doc_frozen.pk,
@@ -642,28 +651,24 @@ class ConsumerPlugin(
                             root_doc = Document.objects.get(
                                 pk=self.input_doc.root_document_id,
                             )
+                            actor = (
+                                User.objects.filter(pk=self.metadata.actor_id).first()
+                                if self.metadata.actor_id is not None
+                                else None
+                            )
+                            ensure_baseline_revision(root_doc, actor=actor)
                             original_document = self._create_version_from_root(
                                 root_doc,
                                 text=text,
                                 page_count=page_count,
                                 mime_type=mime_type,
                             )
-                            actor = None
 
                             # Save the new version, potentially creating an audit log entry for the version addition if enabled.
-                            if (
-                                settings.AUDIT_LOG_ENABLED
-                                and self.metadata.actor_id is not None
-                            ):
-                                actor = User.objects.filter(
-                                    pk=self.metadata.actor_id,
-                                ).first()
-                                if actor is not None:
-                                    from auditlog.context import set_actor  # type: ignore[import-untyped]
+                            if settings.AUDIT_LOG_ENABLED and actor is not None:
+                                from auditlog.context import set_actor  # type: ignore[import-untyped]
 
-                                    with set_actor(actor):
-                                        original_document.save()
-                                else:
+                                with set_actor(actor):
                                     original_document.save()
                             else:
                                 original_document.save()
@@ -791,6 +796,26 @@ class ConsumerPlugin(
                         # Any filename follow-up from this save is deferred by
                         # the scope above until after commit.
                         document.save(write_file_paths=True)
+
+                        if Document.objects.filter(pk=document.pk).exists():
+                            if document.root_document_id:
+                                create_revision(
+                                    document.root_document,
+                                    file_version=document,
+                                    change_type=(
+                                        DocumentRevision.ChangeType.FILE_VERSION
+                                    ),
+                                    actor=actor,
+                                    comment=document.version_label or "",
+                                )
+                            else:
+                                create_revision(
+                                    document,
+                                    file_version=document,
+                                    change_type=DocumentRevision.ChangeType.INITIAL,
+                                    actor=document.owner,
+                                    comment="Initial document consumption",
+                                )
 
                         if document.root_document_id:
                             document_updated.send(

@@ -41,8 +41,8 @@ import {
   FILTER_HAS_TAGS_ALL,
   FILTER_STORAGE_PATH,
 } from 'src/app/data/filter-rule-type'
-import { StoragePath } from 'src/app/data/storage-path'
 import { PaperlessTaskStatus } from 'src/app/data/paperless-task'
+import { StoragePath } from 'src/app/data/storage-path'
 import { Tag } from 'src/app/data/tag'
 import { SETTINGS_KEYS, SuggestionSource } from 'src/app/data/ui-settings'
 import { PermissionsGuard } from 'src/app/guards/permissions.guard'
@@ -60,8 +60,8 @@ import { StoragePathService } from 'src/app/services/rest/storage-path.service'
 import { TagService } from 'src/app/services/rest/tag.service'
 import { UserService } from 'src/app/services/rest/user.service'
 import { SettingsService } from 'src/app/services/settings.service'
-import { ToastService } from 'src/app/services/toast.service'
 import { TaskNotificationService } from 'src/app/services/task-notification.service'
+import { ToastService } from 'src/app/services/toast.service'
 import { TrashService } from 'src/app/services/trash.service'
 import { WebsocketStatusService } from 'src/app/services/websocket-status.service'
 import { environment } from 'src/environments/environment'
@@ -3277,5 +3277,25 @@ describe('DocumentDetailComponent', () => {
       createObjectURLSpy.mockRestore()
       revokeObjectURLSpy.mockRestore()
     })
+  })
+
+  it('should disable editing and show banner when document is revision_locked', () => {
+    currentUserCan = true
+    currentUserHasObjectPermissions = true
+    currentUserOwnsObject = true
+    jest
+      .spyOn(activatedRoute, 'paramMap', 'get')
+      .mockReturnValue(of(convertToParamMap({ id: 3, section: 'details' })))
+    jest
+      .spyOn(documentService, 'get')
+      .mockReturnValueOnce(of({ ...doc, revision_locked: true }))
+    jest.spyOn(documentService, 'getMetadata').mockReturnValue(of({}))
+
+    fixture.detectChanges()
+
+    expect(component.userCanEdit).toBe(false)
+    expect(component.userCanChangeRevisions).toBe(true)
+    expect(component.documentForm.disabled).toBe(true)
+    expect(fixture.nativeElement.textContent).toContain('revision-locked')
   })
 })

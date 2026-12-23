@@ -161,6 +161,7 @@ from documents.models import Correspondent
 from documents.models import CustomField
 from documents.models import CustomFieldInstance
 from documents.models import Document
+from documents.models import DocumentRevision
 from documents.models import DocumentType
 from documents.models import Note
 from documents.models import OcrTemplate
@@ -198,6 +199,18 @@ from documents.permissions import set_permissions_for_objects
 from documents.permissions import user_is_unrestricted
 from documents.plugins.date_parsing import get_date_parser
 from documents.regex import safe_regex_fullmatch
+from documents.revisions import RevisionLockedError
+from documents.revisions import create_revision
+from documents.revisions import diff_revisions
+from documents.revisions import ensure_baseline_revision
+from documents.revisions import ensure_document_unlocked
+from documents.revisions import is_file_version_locked
+from documents.revisions import lock_document_revisions
+from documents.revisions import lock_revision_chain
+from documents.revisions import locked_root_document_ids
+from documents.revisions import restore_revision
+from documents.revisions import unlock_document_revisions
+from documents.revisions import verify_document_revisions
 from documents.schema import generate_object_with_permissions_schema
 from documents.search import SearchHit
 from documents.serialisers import AcknowledgeTasksViewSerializer
@@ -208,6 +221,12 @@ from documents.serialisers import CorrespondentSerializer
 from documents.serialisers import CustomFieldSerializer
 from documents.serialisers import DeleteDocumentsSerializer
 from documents.serialisers import DocumentBarcodeSerializer
+from documents.serialisers import DocumentRevisionCreateSerializer
+from documents.serialisers import DocumentRevisionDiffSerializer
+from documents.serialisers import DocumentRevisionLockSerializer
+from documents.serialisers import DocumentRevisionRestoreSerializer
+from documents.serialisers import DocumentRevisionSerializer
+from documents.serialisers import DocumentRevisionVerifySerializer
 from documents.serialisers import DocumentSelectionSerializer
 from documents.serialisers import DocumentSerializer
 from documents.serialisers import DocumentTypeSerializer
@@ -1293,12 +1312,20 @@ class DocumentViewSet(
     def update(self, request, *args, **kwargs):
         partial = kwargs.pop("partial", False)
         root_doc = self.get_object()
+        ensure_document_unlocked(root_doc)
         content_doc = (
             self._resolve_file_doc(root_doc, request)
             if "version" in request.query_params
             else get_latest_version_for_root(root_doc)
         )
         content_updated = "content" in request.data
+        if content_updated and is_file_version_locked(root_doc, content_doc):
+            raise RevisionLockedError(
+                _(
+                    "File version is referenced by a locked revision and "
+                    "cannot be modified.",
+                ),
+            )
         updated_content = request.data.get("content") if content_updated else None
 
         data = request.data.copy()
@@ -1315,6 +1342,10 @@ class DocumentViewSet(
             partial=serializer_partial,
         )
         serializer.is_valid(raise_exception=True)
+        revision_comment = str(
+            serializer.validated_data.get("revision_comment") or "",
+        ).strip()
+        ensure_baseline_revision(root_doc, actor=request.user)
         self.perform_update(serializer)
         # The response must reflect the post-move filename and modified time
         flush_pending_file_moves()
@@ -1330,6 +1361,22 @@ class DocumentViewSet(
         except Document.DoesNotExist:
             # Trashed by a concurrent request after our write committed
             raise Http404
+
+        changed_keys = set(request.data.keys()) - {"revision_comment"}
+        change_type = (
+            DocumentRevision.ChangeType.CONTENT
+            if content_updated and changed_keys == {"content"}
+            else DocumentRevision.ChangeType.METADATA
+        )
+        create_revision(
+            refreshed_doc,
+            file_version=content_doc,
+            change_type=change_type,
+            actor=request.user,
+            comment=revision_comment,
+            only_if_changed=not bool(revision_comment),
+        )
+
         response_data = self.get_serializer(refreshed_doc).data
         if "version" in request.query_params and "content" in response_data:
             response_data["content"] = content_doc.content
@@ -1372,9 +1419,12 @@ class DocumentViewSet(
         return Response({"results": serializer.data, "selection_data": selection_data})
 
     def destroy(self, request, *args, **kwargs):
+        doc = self.get_object()
+        ensure_document_unlocked(doc)
+
         from documents.search import get_backend
 
-        get_backend().remove(self.get_object().pk)
+        get_backend().remove(doc.pk)
         try:
             return super().destroy(request, *args, **kwargs)
         except Exception as e:
@@ -1929,6 +1979,7 @@ class DocumentViewSet(
                 return HttpResponseForbidden(
                     "Insufficient permissions to create notes",
                 )
+            ensure_document_unlocked(doc)
 
             note_serializer = NoteCreateSerializer(data=request.data)
             note_serializer.is_valid(raise_exception=True)
@@ -1975,6 +2026,7 @@ class DocumentViewSet(
                 doc,
             ):
                 return HttpResponseForbidden("Insufficient permissions to delete notes")
+            ensure_document_unlocked(doc)
 
             note_id = request.GET.get("id")
             if not note_id:
@@ -2214,6 +2266,7 @@ class DocumentViewSet(
                 )
             ):
                 return HttpResponseForbidden("Insufficient permissions")
+            ensure_document_unlocked(root_doc)
         except Document.DoesNotExist:
             raise Http404
 
@@ -2333,6 +2386,7 @@ class DocumentViewSet(
             "documents.change_document",
         ) or not has_perms_owner_aware(user, "change_document", document):
             return HttpResponseForbidden("Insufficient permissions")
+        ensure_document_unlocked(document)
 
         from documents.zone_ocr import ZoneOcrSkipReason
         from documents.zone_ocr import get_templates_for_document
@@ -2410,6 +2464,7 @@ class DocumentViewSet(
             root_doc,
         ):
             return HttpResponseForbidden("Insufficient permissions")
+        ensure_document_unlocked(root_doc)
 
         version_doc = self._get_version_doc_for_root(root_doc, version_id)
 
@@ -2417,6 +2472,22 @@ class DocumentViewSet(
             return HttpResponseBadRequest(
                 "Cannot delete the root/original version. Delete the document instead.",
             )
+
+        if is_file_version_locked(root_doc, version_doc):
+            raise RevisionLockedError(
+                _(
+                    "Cannot delete a file version referenced by a locked revision.",
+                ),
+            )
+
+        ensure_baseline_revision(
+            root_doc,
+            actor=(
+                request.user
+                if request.user and request.user.is_authenticated
+                else None
+            ),
+        )
 
         from documents.search import get_backend
 
@@ -2447,6 +2518,18 @@ class DocumentViewSet(
         current = versions_newest_first(
             Document.objects.filter(Q(id=root_doc.id) | Q(root_document=root_doc)),
         ).first()
+
+        create_revision(
+            root_doc,
+            file_version=current or root_doc,
+            change_type=DocumentRevision.ChangeType.FILE_VERSION,
+            actor=(
+                request.user
+                if request.user and request.user.is_authenticated
+                else None
+            ),
+            comment=f"Deleted file version #{version_doc_id}",
+        )
 
         document_updated.send(
             sender=self.__class__,
@@ -2498,13 +2581,42 @@ class DocumentViewSet(
             root_doc,
         ):
             return HttpResponseForbidden("Insufficient permissions")
+        ensure_document_unlocked(root_doc)
 
         version_doc = self._get_version_doc_for_root(root_doc, version_id)
+        if is_file_version_locked(root_doc, version_doc):
+            raise RevisionLockedError(
+                _(
+                    "Cannot update the label of a file version referenced by "
+                    "a locked revision.",
+                ),
+            )
         old_label = version_doc.version_label
         version_doc.version_label = serializer.validated_data["version_label"]
         version_doc.save(update_fields=["version_label"])
         root_doc.modified = timezone.now()
         Document.objects.filter(pk=root_doc.pk).update(modified=root_doc.modified)
+
+        if old_label != version_doc.version_label:
+            ensure_baseline_revision(
+                root_doc,
+                actor=(
+                    request.user
+                    if request.user and request.user.is_authenticated
+                    else None
+                ),
+            )
+            create_revision(
+                root_doc,
+                change_type=DocumentRevision.ChangeType.FILE_VERSION,
+                actor=(
+                    request.user
+                    if request.user and request.user.is_authenticated
+                    else None
+                ),
+                comment=f"Updated version #{version_doc.id} label",
+                only_if_changed=True,
+            )
 
         if settings.AUDIT_LOG_ENABLED and old_label != version_doc.version_label:
             actor = (
@@ -2537,6 +2649,405 @@ class DocumentViewSet(
                 "is_root": version_doc.id == root_doc.id,
             },
         )
+
+    def _require_revisions_enabled(self) -> Response | None:
+        if not settings.REVISIONS_ENABLED:
+            return Response(
+                {"detail": "Document revisions are disabled."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return None
+
+    def _get_revision_for_root(
+        self,
+        root_doc: Document,
+        revision_id: str | int,
+    ) -> DocumentRevision:
+        try:
+            rev_id_int = int(revision_id)
+        except (TypeError, ValueError):
+            raise Http404
+        return get_object_or_404(
+            DocumentRevision.objects.select_related(
+                "created_by",
+                "locked_by",
+                "restored_from_revision",
+            ),
+            pk=rev_id_int,
+            document=root_doc,
+        )
+
+    @extend_schema(
+        operation_id="documents_revisions_list_or_create",
+        request=DocumentRevisionCreateSerializer,
+        responses={200: DocumentRevisionSerializer(many=True)},
+    )
+    @action(
+        methods=["get", "post"],
+        detail=True,
+        url_path="revisions",
+        permission_classes=[IsAuthenticated],
+        pagination_class=None,
+        filter_backends=[],
+    )
+    def revisions(self, request: Request, pk: str | None = None) -> HttpResponse:
+        disabled = self._require_revisions_enabled()
+        if disabled is not None:
+            return disabled
+
+        root_doc = self._get_root_doc_for_version_action(pk)
+        if request.method == "GET":
+            if not request.user.has_perm(
+                "documents.view_document",
+            ) or not has_perms_owner_aware(request.user, "view_document", root_doc):
+                return HttpResponseForbidden("Insufficient permissions")
+            qs = (
+                DocumentRevision.objects.filter(document=root_doc)
+                .select_related(
+                    "created_by",
+                    "locked_by",
+                    "restored_from_revision",
+                )
+                .order_by("-revision_number", "-id")
+            )
+            serializer = DocumentRevisionSerializer(qs, many=True)
+            return Response(serializer.data)
+
+        if not request.user.has_perm(
+            "documents.change_document",
+        ) or not has_perms_owner_aware(request.user, "change_document", root_doc):
+            return HttpResponseForbidden("Insufficient permissions")
+        ensure_document_unlocked(root_doc)
+
+        create_serializer = DocumentRevisionCreateSerializer(data=request.data)
+        create_serializer.is_valid(raise_exception=True)
+        revision = create_revision(
+            root_doc,
+            change_type=DocumentRevision.ChangeType.MANUAL,
+            actor=cast("User", request.user),
+            comment=create_serializer.validated_data["comment"],
+            lock=create_serializer.validated_data["lock"],
+        )
+        assert revision is not None
+        if revision.is_locked:
+            lock_revision_chain(
+                root_doc,
+                revision,
+                actor=cast("User", request.user),
+            )
+            revision.refresh_from_db()
+        return Response(
+            DocumentRevisionSerializer(revision).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    @extend_schema(
+        operation_id="documents_revisions_diff",
+        parameters=[
+            OpenApiParameter(
+                name="from",
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=True,
+                description="Source revision ID.",
+            ),
+            OpenApiParameter(
+                name="to",
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Target revision ID. Defaults to the latest revision.",
+            ),
+        ],
+        responses={200: DocumentRevisionDiffSerializer},
+    )
+    @action(
+        methods=["get"],
+        detail=True,
+        url_path="revisions/diff",
+        permission_classes=[IsAuthenticated],
+        filter_backends=[],
+    )
+    def diff_document_revisions(
+        self,
+        request: Request,
+        pk: str | None = None,
+    ) -> HttpResponse:
+        disabled = self._require_revisions_enabled()
+        if disabled is not None:
+            return disabled
+
+        root_doc = self._get_root_doc_for_version_action(pk)
+        if not request.user.has_perm(
+            "documents.view_document",
+        ) or not has_perms_owner_aware(request.user, "view_document", root_doc):
+            return HttpResponseForbidden("Insufficient permissions")
+
+        from_param = request.query_params.get("from") or request.query_params.get(
+            "from_revision",
+        )
+        to_param = request.query_params.get("to") or request.query_params.get(
+            "to_revision",
+        )
+        if not from_param:
+            raise ValidationError({"from": ["This query parameter is required."]})
+
+        from_rev = self._get_revision_for_root(root_doc, from_param)
+        if to_param:
+            to_rev = self._get_revision_for_root(root_doc, to_param)
+        else:
+            latest_rev = (
+                DocumentRevision.objects.filter(document=root_doc)
+                .order_by("-revision_number", "-id")
+                .first()
+            )
+            if latest_rev is None:
+                raise Http404
+            to_rev = latest_rev
+
+        result = diff_revisions(from_rev, to_rev)
+        return Response(DocumentRevisionDiffSerializer(result).data)
+
+    @extend_schema(
+        operation_id="documents_revisions_verify",
+        responses={200: DocumentRevisionVerifySerializer},
+    )
+    @action(
+        methods=["get"],
+        detail=True,
+        url_path="revisions/verify",
+        permission_classes=[IsAuthenticated],
+        filter_backends=[],
+    )
+    def verify_document_revisions(
+        self,
+        request: Request,
+        pk: str | None = None,
+    ) -> HttpResponse:
+        disabled = self._require_revisions_enabled()
+        if disabled is not None:
+            return disabled
+
+        root_doc = self._get_root_doc_for_version_action(pk)
+        if not request.user.has_perm(
+            "documents.view_document",
+        ) or not has_perms_owner_aware(request.user, "view_document", root_doc):
+            return HttpResponseForbidden("Insufficient permissions")
+
+        result = verify_document_revisions(root_doc)
+        return Response(DocumentRevisionVerifySerializer(result).data)
+
+    @extend_schema(
+        operation_id="documents_revisions_lock_document",
+        request=DocumentRevisionLockSerializer,
+        responses={200: DocumentRevisionSerializer},
+    )
+    @action(
+        methods=["post"],
+        detail=True,
+        url_path="revisions/lock",
+        permission_classes=[IsAuthenticated],
+        filter_backends=[],
+    )
+    def lock_document_revisions(
+        self,
+        request: Request,
+        pk: str | None = None,
+    ) -> HttpResponse:
+        disabled = self._require_revisions_enabled()
+        if disabled is not None:
+            return disabled
+
+        root_doc = self._get_root_doc_for_version_action(pk)
+        if not request.user.has_perm(
+            "documents.change_document",
+        ) or not has_perms_owner_aware(request.user, "change_document", root_doc):
+            return HttpResponseForbidden("Insufficient permissions")
+
+        serializer = DocumentRevisionLockSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        seal_rev = lock_document_revisions(
+            root_doc,
+            actor=cast("User", request.user),
+            comment=serializer.validated_data["comment"],
+        )
+        return Response(DocumentRevisionSerializer(seal_rev).data)
+
+    @extend_schema(
+        operation_id="documents_revisions_unlock_document",
+        request=DocumentRevisionLockSerializer,
+        responses={
+            200: inline_serializer(
+                name="UnlockDocumentRevisionsResult",
+                fields={
+                    "revision_locked": serializers.BooleanField(),
+                },
+            ),
+        },
+    )
+    @action(
+        methods=["post"],
+        detail=True,
+        url_path="revisions/unlock",
+        permission_classes=[IsAuthenticated],
+        filter_backends=[],
+    )
+    def unlock_document_revisions(
+        self,
+        request: Request,
+        pk: str | None = None,
+    ) -> HttpResponse:
+        disabled = self._require_revisions_enabled()
+        if disabled is not None:
+            return disabled
+
+        root_doc = self._get_root_doc_for_version_action(pk)
+        user = cast("User", request.user)
+        if (
+            not user.has_perm("documents.change_document")
+            or not has_perms_owner_aware(user, "change_document", root_doc)
+            or (
+                root_doc.owner is not None
+                and root_doc.owner != user
+                and not user.is_superuser
+            )
+        ):
+            return HttpResponseForbidden("Insufficient permissions")
+
+        serializer = DocumentRevisionLockSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        updated = unlock_document_revisions(
+            root_doc,
+            actor=user,
+            comment=serializer.validated_data["comment"],
+        )
+        return Response({"revision_locked": updated.revision_locked})
+
+    @extend_schema(
+        operation_id="documents_revisions_retrieve",
+        responses={200: DocumentRevisionSerializer},
+    )
+    @action(
+        methods=["get"],
+        detail=True,
+        url_path=r"revisions/(?P<revision_id>\d+)",
+        permission_classes=[IsAuthenticated],
+        filter_backends=[],
+    )
+    def revision_detail(
+        self,
+        request: Request,
+        pk: str | None = None,
+        revision_id: str | None = None,
+    ) -> HttpResponse:
+        disabled = self._require_revisions_enabled()
+        if disabled is not None:
+            return disabled
+
+        root_doc = self._get_root_doc_for_version_action(pk)
+        if not request.user.has_perm(
+            "documents.view_document",
+        ) or not has_perms_owner_aware(request.user, "view_document", root_doc):
+            return HttpResponseForbidden("Insufficient permissions")
+
+        assert revision_id is not None
+        revision = self._get_revision_for_root(root_doc, revision_id)
+        return Response(DocumentRevisionSerializer(revision).data)
+
+    @extend_schema(
+        operation_id="documents_revisions_restore",
+        request=DocumentRevisionRestoreSerializer,
+        responses={
+            200: inline_serializer(
+                name="RestoreDocumentRevisionResult",
+                fields={
+                    "revision": DocumentRevisionSerializer(),
+                    "warnings": serializers.ListField(
+                        child=serializers.CharField(),
+                    ),
+                },
+            ),
+        },
+    )
+    @action(
+        methods=["post"],
+        detail=True,
+        url_path=r"revisions/(?P<revision_id>\d+)/restore",
+        permission_classes=[IsAuthenticated],
+        filter_backends=[],
+    )
+    def restore_document_revision(
+        self,
+        request: Request,
+        pk: str | None = None,
+        revision_id: str | None = None,
+    ) -> HttpResponse:
+        disabled = self._require_revisions_enabled()
+        if disabled is not None:
+            return disabled
+
+        root_doc = self._get_root_doc_for_version_action(pk)
+        if not request.user.has_perm(
+            "documents.change_document",
+        ) or not has_perms_owner_aware(request.user, "change_document", root_doc):
+            return HttpResponseForbidden("Insufficient permissions")
+
+        assert revision_id is not None
+        target_revision = self._get_revision_for_root(root_doc, revision_id)
+        serializer = DocumentRevisionRestoreSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        result = restore_revision(
+            root_doc,
+            target_revision,
+            actor=cast("User", request.user),
+            comment=serializer.validated_data["comment"],
+            restore_metadata=serializer.validated_data["restore_metadata"],
+            restore_content=serializer.validated_data["restore_content"],
+            restore_file_version=serializer.validated_data["restore_file_version"],
+        )
+        return Response(
+            {
+                "revision": DocumentRevisionSerializer(result.revision).data,
+                "warnings": result.warnings,
+            },
+        )
+
+    @extend_schema(
+        operation_id="documents_revisions_lock",
+        responses={200: DocumentRevisionSerializer},
+    )
+    @action(
+        methods=["post"],
+        detail=True,
+        url_path=r"revisions/(?P<revision_id>\d+)/lock",
+        permission_classes=[IsAuthenticated],
+        filter_backends=[],
+    )
+    def lock_document_revision(
+        self,
+        request: Request,
+        pk: str | None = None,
+        revision_id: str | None = None,
+    ) -> HttpResponse:
+        disabled = self._require_revisions_enabled()
+        if disabled is not None:
+            return disabled
+
+        root_doc = self._get_root_doc_for_version_action(pk)
+        if not request.user.has_perm(
+            "documents.change_document",
+        ) or not has_perms_owner_aware(request.user, "change_document", root_doc):
+            return HttpResponseForbidden("Insufficient permissions")
+
+        assert revision_id is not None
+        target_revision = self._get_revision_for_root(root_doc, revision_id)
+        lock_revision_chain(
+            root_doc,
+            target_revision,
+            actor=cast("User", request.user),
+        )
+        target_revision.refresh_from_db()
+        return Response(DocumentRevisionSerializer(target_revision).data)
 
 
 class ChatStreamingSerializer(serializers.Serializer[dict[str, Any]]):
@@ -3182,6 +3693,19 @@ class DocumentOperationPermissionMixin(PassUserMixin, DocumentSelectionMixin):
         ):
             return HttpResponseForbidden("Insufficient permissions")
 
+        if not (
+            method is bulk_edit.merge
+            and not parameters.get("delete_originals", False)
+        ):
+            locked_ids = locked_root_document_ids(documents)
+            if locked_ids:
+                raise RevisionLockedError(
+                    _(
+                        "One or more selected documents are revision-locked: %(ids)s",
+                    )
+                    % {"ids": ", ".join(map(str, locked_ids))},
+                )
+
         try:
             return self._queue_bulk_operation(
                 method,
@@ -3252,6 +3776,15 @@ class BulkEditView(DocumentOperationPermissionMixin):
             parameters=parameters,
         ):
             return HttpResponseForbidden("Insufficient permissions")
+
+        locked_ids = locked_root_document_ids(documents)
+        if locked_ids:
+            raise RevisionLockedError(
+                _(
+                    "One or more selected documents are revision-locked: %(ids)s",
+                )
+                % {"ids": ", ".join(map(str, locked_ids))},
+            )
 
         try:
             return self._queue_bulk_operation(
@@ -4351,6 +4884,7 @@ class UiSettingsView(GenericAPIView[Any]):
             ui_settings["app_logo"] = general_config.app_logo
 
         ui_settings["auditlog_enabled"] = settings.AUDIT_LOG_ENABLED
+        ui_settings["revisions_enabled"] = settings.REVISIONS_ENABLED
 
         ui_settings["remote_ocr"] = {
             "configured": RemoteEngineConfig.from_app_config().engine_is_valid(),

@@ -6,6 +6,7 @@ from documents.models import Correspondent
 from documents.models import CustomField
 from documents.models import CustomFieldInstance
 from documents.models import Document
+from documents.models import DocumentRevision
 from documents.models import DocumentType
 from documents.models import Note
 from documents.models import PaperlessTask
@@ -233,10 +234,51 @@ class CustomFieldInstancesAdmin(GuardedModelAdmin):
         )
 
 
+class DocumentRevisionAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
+    list_display = (
+        "id",
+        "document",
+        "revision_number",
+        "change_type",
+        "is_locked",
+        "created_at",
+        "created_by",
+    )
+    list_filter = ("change_type", "is_locked", "created_at")
+    search_fields = ("document__title", "comment", "revision_hash")
+    readonly_fields = (
+        "document",
+        "file_version",
+        "revision_number",
+        "parent_revision",
+        "restored_from_revision",
+        "change_type",
+        "comment",
+        "snapshot",
+        "previous_hash",
+        "revision_hash",
+        "is_locked",
+        "locked_at",
+        "locked_by",
+        "created_at",
+        "created_by",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
 admin.site.register(Correspondent, CorrespondentAdmin)
 admin.site.register(Tag, TagAdmin)
 admin.site.register(DocumentType, DocumentTypeAdmin)
 admin.site.register(Document, DocumentAdmin)
+admin.site.register(DocumentRevision, DocumentRevisionAdmin)
 admin.site.register(SavedView, SavedViewAdmin)
 admin.site.register(StoragePath, StoragePathAdmin)
 admin.site.register(PaperlessTask, TaskAdmin)

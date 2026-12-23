@@ -943,6 +943,17 @@ As of version 2.7, Paperless-ngx automatically records all changes to a document
 Changes to documents are visible under the "History" tab. Note that certain changes such as those made by workflows, record the 'actor'
 as "System".
 
+## Document Revisions
+
+When [`PAPERLESS_REVISIONS_ENABLED`](configuration.md#PAPERLESS_REVISIONS_ENABLED) is enabled (default), Paperless-ngx maintains an append-only, SHA-256 hash-chained revision history for each document under the **Revisions** tab:
+
+- **Full Snapshots:** Every revision captures metadata (title, created date, correspondent, document type, storage path, ASN, tags, custom fields), OCR content, and the active file version checksum.
+- **Manual Checkpoints:** Create named revision checkpoints at any time with an optional comment and optional immediate sealing.
+- **Compare (Diff):** Compare any two revisions to inspect changed metadata fields and a unified diff of extracted OCR text.
+- **Non-Destructive Restore:** Restore an earlier revision without erasing history — restoring applies the target snapshot (cloning an older file version if needed) and appends a new `Restored` revision.
+- **Sealing & Revision Locking:** Seal individual revisions to protect their referenced file versions from deletion or in-place OCR edits, or lock the entire document to prevent any modifications or deletion until explicitly unlocked by the owner or a superuser.
+- **Integrity Verification:** Verify hash chains from the **Revisions** tab or via `manage.py verify_revisions`.
+
 ## Document Trash
 
 When you first delete a document it is moved to the 'trash' until either it is explicitly deleted or it is automatically removed after a set amount of time has passed.
