@@ -32,6 +32,7 @@ from documents.models import Correspondent
 from documents.models import CustomField
 from documents.models import CustomFieldInstance
 from documents.models import Document
+from documents.models import DocumentRevision
 from documents.models import DocumentType
 from documents.models import OcrTemplate
 from documents.models import PaperlessTask
@@ -40,6 +41,11 @@ from documents.models import Tag
 from documents.permissions import PermissionsSpec
 from documents.permissions import set_permissions_for_objects
 from documents.plugins.helpers import DocumentsStatusManager
+from documents.revisions import create_revision
+from documents.revisions import ensure_baseline_revision
+from documents.revisions import ensure_baseline_revisions_bulk
+from documents.revisions import locked_root_document_ids
+from documents.revisions import record_bulk_revisions
 from documents.tasks import bulk_update_documents
 from documents.tasks import consume_file
 from documents.tasks import remove_document_from_index
@@ -157,17 +163,26 @@ def set_correspondent(
     *,
     update_callback: Callable[[list[int]], None] | None = None,
 ) -> Literal["OK"]:
+    locked = set(locked_root_document_ids(doc_ids))
+    unlocked_doc_ids = [doc_id for doc_id in doc_ids if doc_id not in locked]
+    if not unlocked_doc_ids:
+        return "OK"
+
     if correspondent:
         correspondent = Correspondent.objects.only("pk").get(id=correspondent)
 
+    ensure_baseline_revisions_bulk(unlocked_doc_ids)
     qs = (
-        Document.objects.filter(Q(id__in=doc_ids) & ~Q(correspondent=correspondent))
+        Document.objects.filter(
+            Q(id__in=unlocked_doc_ids) & ~Q(correspondent=correspondent),
+        )
         .select_related("correspondent")
         .only("pk", "correspondent__id")
     )
     affected_docs = list(qs.values_list("pk", flat=True))
     qs.update(correspondent=correspondent)
 
+    record_bulk_revisions(affected_docs, comment="Bulk edit correspondent")
     _finish_metadata_edit(affected_docs, update_callback)
 
     return "OK"
@@ -179,12 +194,18 @@ def set_storage_path(
     *,
     update_callback: Callable[[list[int]], None] | None = None,
 ) -> Literal["OK"]:
+    locked = set(locked_root_document_ids(doc_ids))
+    unlocked_doc_ids = [doc_id for doc_id in doc_ids if doc_id not in locked]
+    if not unlocked_doc_ids:
+        return "OK"
+
     if storage_path:
         storage_path = StoragePath.objects.only("pk").get(id=storage_path)
 
+    ensure_baseline_revisions_bulk(unlocked_doc_ids)
     qs = (
         Document.objects.filter(
-            Q(id__in=doc_ids) & ~Q(storage_path=storage_path),
+            Q(id__in=unlocked_doc_ids) & ~Q(storage_path=storage_path),
         )
         .select_related("storage_path")
         .only("pk", "storage_path__id")
@@ -192,6 +213,7 @@ def set_storage_path(
     affected_docs = list(qs.values_list("pk", flat=True))
     qs.update(storage_path=storage_path)
 
+    record_bulk_revisions(affected_docs, comment="Bulk edit storage path")
     _finish_metadata_edit(affected_docs, update_callback)
 
     return "OK"
@@ -203,17 +225,26 @@ def set_document_type(
     *,
     update_callback: Callable[[list[int]], None] | None = None,
 ) -> Literal["OK"]:
+    locked = set(locked_root_document_ids(doc_ids))
+    unlocked_doc_ids = [doc_id for doc_id in doc_ids if doc_id not in locked]
+    if not unlocked_doc_ids:
+        return "OK"
+
     if document_type:
         document_type = DocumentType.objects.only("pk").get(id=document_type)
 
+    ensure_baseline_revisions_bulk(unlocked_doc_ids)
     qs = (
-        Document.objects.filter(Q(id__in=doc_ids) & ~Q(document_type=document_type))
+        Document.objects.filter(
+            Q(id__in=unlocked_doc_ids) & ~Q(document_type=document_type),
+        )
         .select_related("document_type")
         .only("pk", "document_type__id")
     )
     affected_docs = list(qs.values_list("pk", flat=True))
     qs.update(document_type=document_type)
 
+    record_bulk_revisions(affected_docs, comment="Bulk edit document type")
     _finish_metadata_edit(affected_docs, update_callback)
 
     return "OK"
@@ -225,15 +256,23 @@ def add_tag(
     *,
     update_callback: Callable[[list[int]], None] | None = None,
 ) -> Literal["OK"]:
+    locked = set(locked_root_document_ids(doc_ids))
+    unlocked_doc_ids = [doc_id for doc_id in doc_ids if doc_id not in locked]
+    if not unlocked_doc_ids:
+        return "OK"
+
     tag_obj = Tag.objects.get(pk=tag)
     tags_to_add = [tag_obj, *tag_obj.get_ancestors()]
 
+    ensure_baseline_revisions_bulk(unlocked_doc_ids)
     DocumentTagRelationship = Document.tags.through
     to_create = []
     affected_docs: set[int] = set()
 
     for t in tags_to_add:
-        qs = Document.objects.filter(Q(id__in=doc_ids) & ~Q(tags__id=t.id)).only("pk")
+        qs = Document.objects.filter(
+            Q(id__in=unlocked_doc_ids) & ~Q(tags__id=t.id),
+        ).only("pk")
         doc_ids_missing_tag = list(qs.values_list("pk", flat=True))
         affected_docs.update(doc_ids_missing_tag)
         to_create.extend(
@@ -245,6 +284,7 @@ def add_tag(
         DocumentTagRelationship.objects.bulk_create(to_create)
 
     if affected_docs:
+        record_bulk_revisions(list(affected_docs), comment="Bulk add tag")
         _finish_metadata_edit(list(affected_docs), update_callback)
 
     return "OK"
@@ -256,18 +296,25 @@ def remove_tag(
     *,
     update_callback: Callable[[list[int]], None] | None = None,
 ) -> Literal["OK"]:
+    locked = set(locked_root_document_ids(doc_ids))
+    unlocked_doc_ids = [doc_id for doc_id in doc_ids if doc_id not in locked]
+    if not unlocked_doc_ids:
+        return "OK"
+
     tag_obj = Tag.objects.get(pk=tag)
     tag_ids = [tag_obj.id, *tag_obj.get_descendants_pks()]
 
+    ensure_baseline_revisions_bulk(unlocked_doc_ids)
     DocumentTagRelationship = Document.tags.through
     qs = DocumentTagRelationship.objects.filter(
-        document_id__in=doc_ids,
+        document_id__in=unlocked_doc_ids,
         tag_id__in=tag_ids,
     )
     affected_docs = list(qs.values_list("document_id", flat=True).distinct())
     qs.delete()
 
     if affected_docs:
+        record_bulk_revisions(affected_docs, comment="Bulk remove tag")
         _finish_metadata_edit(affected_docs, update_callback)
 
     return "OK"
@@ -280,7 +327,13 @@ def modify_tags(
     *,
     update_callback: Callable[[list[int]], None] | None = None,
 ) -> Literal["OK"]:
-    qs = Document.objects.filter(id__in=doc_ids).only("pk")
+    locked = set(locked_root_document_ids(doc_ids))
+    unlocked_doc_ids = [doc_id for doc_id in doc_ids if doc_id not in locked]
+    if not unlocked_doc_ids:
+        return "OK"
+
+    ensure_baseline_revisions_bulk(unlocked_doc_ids)
+    qs = Document.objects.filter(id__in=unlocked_doc_ids).only("pk")
     affected_docs = list(qs.values_list("pk", flat=True))
     DocumentTagRelationship = Document.tags.through
 
@@ -322,6 +375,7 @@ def modify_tags(
                 )
 
     if affected_docs:
+        record_bulk_revisions(affected_docs, comment="Bulk modify tags")
         _finish_metadata_edit(affected_docs, update_callback)
 
     return "OK"
@@ -334,7 +388,13 @@ def modify_custom_fields(
     *,
     update_callback: Callable[[list[int]], None] | None = None,
 ) -> Literal["OK"]:
-    qs = Document.objects.filter(id__in=doc_ids).only("pk")
+    locked = set(locked_root_document_ids(doc_ids))
+    unlocked_doc_ids = [doc_id for doc_id in doc_ids if doc_id not in locked]
+    if not unlocked_doc_ids:
+        return "OK"
+
+    ensure_baseline_revisions_bulk(unlocked_doc_ids)
+    qs = Document.objects.filter(id__in=unlocked_doc_ids).only("pk")
     affected_docs = list(qs.values_list("pk", flat=True))
     # Ensure add_custom_fields is a list of (int, value) tuples, supports old API
     add_custom_fields = (
@@ -395,6 +455,7 @@ def modify_custom_fields(
         field_id__in=remove_custom_fields,
     ).hard_delete()
 
+    record_bulk_revisions(affected_docs, comment="Bulk modify custom fields")
     _finish_metadata_edit(affected_docs, update_callback)
 
     return "OK"
@@ -403,8 +464,10 @@ def modify_custom_fields(
 @shared_task
 def delete(doc_ids: list[int]) -> Literal["OK"]:
     try:
+        locked_roots = set(locked_root_document_ids(doc_ids))
         root_ids = (
             Document.objects.filter(id__in=doc_ids, root_document__isnull=True)
+            .exclude(id__in=locked_roots)
             .values_list("id", flat=True)
             .distinct()
         )
@@ -414,7 +477,13 @@ def delete(doc_ids: list[int]) -> Literal["OK"]:
             .values_list("id", flat=True)
             .distinct()
         )
-        delete_ids = list({*doc_ids, *version_ids})
+        delete_ids = [
+            doc_id
+            for doc_id in {*doc_ids, *version_ids}
+            if doc_id not in locked_roots
+        ]
+        if not delete_ids:
+            return "OK"
 
         Document.objects.filter(id__in=delete_ids).delete(transaction_id=uuid.uuid4())
 
@@ -498,7 +567,13 @@ def set_permissions(
     merge: bool = False,
     update_callback: Callable[[list[int]], None] | None = None,
 ) -> Literal["OK"]:
-    qs = Document.objects.filter(id__in=doc_ids).select_related("owner")
+    locked = set(locked_root_document_ids(doc_ids))
+    unlocked_doc_ids = [doc_id for doc_id in doc_ids if doc_id not in locked]
+    if not unlocked_doc_ids:
+        return "OK"
+
+    ensure_baseline_revisions_bulk(unlocked_doc_ids)
+    qs = Document.objects.filter(id__in=unlocked_doc_ids).select_related("owner")
 
     if merge:
         # If merging, only set owner for documents that don't have an owner
@@ -514,6 +589,7 @@ def set_permissions(
         merge=merge,
     )
 
+    record_bulk_revisions(affected_docs, comment="Bulk edit permissions")
     _finish_metadata_edit(affected_docs, update_callback)
 
     return "OK"
@@ -704,6 +780,9 @@ def validate_merge_as_versions_state(
     if any(document.root_document_id is not None for document in documents):
         raise ValueError("Only top-level documents can be merged as versions.")
 
+    if any(document.revision_locked for document in documents):
+        raise ValueError("Revision-locked documents cannot be merged as versions.")
+
     source_ids = [
         document.pk for document in documents if document.pk != root_document_id
     ]
@@ -733,6 +812,7 @@ def merge_as_versions(
         validate_merge_as_versions_state(documents, root_document_id)
         source_ids = [doc_id for doc_id in doc_ids if doc_id != root_document_id]
         root_document = documents_by_id[root_document_id]
+        ensure_baseline_revision(root_document, actor=user)
         next_version_index = (
             Document.global_objects.filter(
                 root_document_id=root_document_id,
@@ -781,6 +861,13 @@ def merge_as_versions(
             )
 
         Document.objects.filter(pk=root_document.pk).update(**root_updates)
+
+        create_revision(
+            root_document,
+            change_type=DocumentRevision.ChangeType.FILE_VERSION,
+            actor=user,
+            comment=f"Merged documents {source_ids} as versions",
+        )
 
         if settings.AUDIT_LOG_ENABLED:
             # update() doesn't fire auditlog signals, so manual
@@ -1309,21 +1396,35 @@ def run_zone_ocr(
     failed_ids: list[int] = []
     try:
         for document in targets.values():
+            root_document = get_root_document(document)
+            if root_document.revision_locked:
+                logger.warning(
+                    "Skipping zone OCR for revision-locked document %s",
+                    root_document.pk,
+                )
+                continue
             try:
                 templates = (
                     [selected_template]
                     if selected_template is not None
                     else get_templates_for_document(document, requester=user)
                 )
+                ensure_baseline_revision(root_document, actor=user)
                 results = run_zone_extraction(document, templates=templates)
                 if zone_results_written(results):
-                    written_ids.append(get_root_document(document).pk)
+                    written_ids.append(root_document.pk)
             except Exception:
                 logger.exception("Zone OCR failed for document %s", document.pk)
                 failed_ids.append(document.pk)
     finally:
         if written_ids:
-            bulk_update_documents(list(dict.fromkeys(written_ids)))
+            deduped_written_ids = list(dict.fromkeys(written_ids))
+            record_bulk_revisions(
+                deduped_written_ids,
+                actor=user,
+                comment="Zone OCR extraction",
+            )
+            bulk_update_documents(deduped_written_ids)
 
     if failed_ids:
         raise RuntimeError(

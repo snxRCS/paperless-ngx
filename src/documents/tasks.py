@@ -17,6 +17,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.contrib.sessions.models import Session
 from django.db import models
 from django.db import transaction
+from django.db.models import Q
 from django.db.models.signals import post_save
 from django.utils import timezone
 
@@ -50,6 +51,7 @@ from documents.models import Correspondent
 from documents.models import CustomFieldInstance
 from documents.models import Document
 from documents.models import DocumentBarcode
+from documents.models import DocumentRevision
 from documents.models import DocumentType
 from documents.models import PaperlessTask
 from documents.models import ShareLink
@@ -64,6 +66,9 @@ from documents.plugins.base import ConsumeTaskPlugin
 from documents.plugins.base import StopConsumeTaskError
 from documents.plugins.helpers import ProgressManager
 from documents.plugins.helpers import ProgressStatusOptions
+from documents.revisions import create_revision
+from documents.revisions import ensure_baseline_revision
+from documents.revisions import is_file_version_locked
 from documents.sanity_checker import SanityCheckFailedException
 from documents.search._backend import SearchIndexLockError
 from documents.signals import document_updated
@@ -75,6 +80,7 @@ from documents.utils import compute_checksum
 from documents.utils import identity
 from documents.utils import remove_nul_characters
 from documents.versioning import annotate_effective_content
+from documents.versioning import get_root_document
 from documents.workflows.utils import get_workflows_for_trigger
 from paperless.config import AIConfig
 from paperless.config import BarcodeConfig
@@ -412,6 +418,12 @@ def update_document_content_maybe_archive_file(
     or if explicitly asked for via ``remote_ocr``.
     """
     document = Document.objects.get(id=document_id)
+    root_doc = get_root_document(document)
+    if root_doc.revision_locked or is_file_version_locked(root_doc, document):
+        logger.warning(
+            f"Skipping reprocess for revision-locked document {document_id}",
+        )
+        return
 
     mime_type = document.mime_type
 
@@ -456,6 +468,7 @@ def update_document_content_maybe_archive_file(
                 # Loaded before the (long) parse; read current metadata now
                 # that the lock is held, for the archive filename.
                 document.refresh_from_db()
+                ensure_baseline_revision(root_doc)
                 oldDocument = Document.objects.get(pk=document.pk)
                 if parser.get_archive_path():
                     checksum = compute_checksum(parser.get_archive_path())
@@ -538,6 +551,13 @@ def update_document_content_maybe_archive_file(
                 shutil.move(thumbnail, document.thumbnail_path)
 
             document.refresh_from_db()
+            create_revision(
+                root_doc,
+                file_version=document,
+                change_type=DocumentRevision.ChangeType.CONTENT,
+                comment="Document reprocessed",
+                only_if_changed=True,
+            )
             logger.info(
                 f"Updating index for document {document_id} ({document.archive_checksum})",
             )
@@ -606,7 +626,7 @@ def empty_trash(doc_ids=None) -> None:
                 days=settings.EMPTY_TRASH_DELAY,
             ),
         )
-    )
+    ).exclude(Q(revision_locked=True) | Q(root_document__revision_locked=True))
 
     try:
         deleted_document_ids = list(documents.values_list("id", flat=True))

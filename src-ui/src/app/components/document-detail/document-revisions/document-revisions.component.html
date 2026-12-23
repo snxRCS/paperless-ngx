@@ -1,0 +1,342 @@
+<div class="d-flex flex-column gap-3">
+  <div class="card border">
+    <div class="card-body py-2 px-3 d-flex flex-wrap align-items-center justify-content-between gap-2">
+      <div class="d-flex align-items-center gap-2">
+        @if (revisionLocked) {
+          <span class="badge text-bg-warning d-inline-flex align-items-center gap-1">
+            <pngx-bs-icon name="file-earmark-lock" width=".9em" height=".9em"></pngx-bs-icon>
+            <span i18n>Revision locked</span>
+          </span>
+        } @else {
+          <span class="badge text-bg-secondary d-inline-flex align-items-center gap-1">
+            <pngx-bs-icon name="unlock" width=".9em" height=".9em"></pngx-bs-icon>
+            <span i18n>Unlocked</span>
+          </span>
+        }
+        <span class="small text-muted">
+          {{ revisions().length }}&nbsp;<ng-container i18n>revision(s)</ng-container>
+        </span>
+      </div>
+
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        <button
+          type="button"
+          class="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+          [disabled]="busy() || loading()"
+          (click)="verifyIntegrity()"
+        >
+          <pngx-bs-icon name="check-circle" width=".9em" height=".9em"></pngx-bs-icon>
+          <span i18n>Verify integrity</span>
+        </button>
+
+        @if (!revisionLocked && canEdit) {
+          <pngx-confirm-button
+            buttonClasses="btn btn-sm btn-outline-warning d-inline-flex align-items-center gap-1"
+            iconName="file-earmark-lock"
+            label="Lock document"
+            i18n-label
+            confirmMessage="Lock this document against edits and deletion? All existing revisions will be sealed."
+            i18n-confirmMessage
+            [disabled]="busy()"
+            (confirm)="lockDocument()"
+          ></pngx-confirm-button>
+        } @else if (revisionLocked && canUnlock) {
+          <pngx-confirm-button
+            buttonClasses="btn btn-sm btn-outline-danger d-inline-flex align-items-center gap-1"
+            iconName="unlock"
+            label="Unlock document"
+            i18n-label
+            confirmMessage="Unlock this document for new edits? Previously sealed revisions stay immutable."
+            i18n-confirmMessage
+            [disabled]="busy()"
+            (confirm)="unlockDocument()"
+          ></pngx-confirm-button>
+        }
+      </div>
+    </div>
+
+    @if ((canEdit && !revisionLocked) || (revisionLocked && canUnlock)) {
+      <div class="card-footer py-2 px-3 bg-body-tertiary">
+        <div class="input-group input-group-sm">
+          <label class="input-group-text" for="revisionLockReason" i18n>Lock / unlock note</label>
+          <input
+            id="revisionLockReason"
+            type="text"
+            class="form-control"
+            [(ngModel)]="lockComment"
+            [ngModelOptions]="{ standalone: true }"
+            [disabled]="busy()"
+            placeholder="Optional reason for audit log"
+            i18n-placeholder
+          />
+        </div>
+      </div>
+    }
+  </div>
+
+  @if (verification(); as verify) {
+    <div
+      class="alert mb-0 py-2 px-3 small"
+      [class.alert-success]="verify.valid"
+      [class.alert-danger]="!verify.valid"
+      role="status"
+    >
+      @if (verify.valid) {
+        <div class="d-flex align-items-center gap-2">
+          <pngx-bs-icon name="check-circle-fill" width="1em" height="1em"></pngx-bs-icon>
+          <span>
+            <ng-container i18n>Hash chain intact</ng-container>
+            ({{ verify.revision_count }} <ng-container i18n>revisions</ng-container>,
+            {{ verify.locked_count }} <ng-container i18n>sealed</ng-container>)
+            @if (verify.head_revision_hash) {
+              &mdash; <code class="ms-1">{{ verify.head_revision_hash.slice(0, 16) }}</code>
+            }
+          </span>
+        </div>
+      } @else {
+        <div>
+          <strong i18n>Integrity verification failed:</strong>
+          <ul class="mb-0 mt-1 ps-3">
+            @for (err of verify.errors; track err.revision_id + '-' + err.code) {
+              <li>r{{ err.revision_number }} ({{ err.code }}): {{ err.detail }}</li>
+            }
+          </ul>
+        </div>
+      }
+    </div>
+  }
+
+  @if (canEdit && !revisionLocked) {
+    <div class="card border">
+      <div class="card-body py-2 px-3">
+        <div class="row g-2 align-items-center">
+          <div class="col">
+            <label class="visually-hidden" for="checkpointComment" i18n>Revision comment</label>
+            <input
+              id="checkpointComment"
+              type="text"
+              class="form-control form-control-sm"
+              [(ngModel)]="checkpointComment"
+              [ngModelOptions]="{ standalone: true }"
+              [disabled]="busy()"
+              placeholder="Checkpoint comment (optional)"
+              i18n-placeholder
+              (keydown.enter)="createCheckpoint()"
+            />
+          </div>
+          <div class="col-auto">
+            <div class="form-check form-check-inline mb-0 small">
+              <input
+                id="checkpointLockCheck"
+                type="checkbox"
+                class="form-check-input"
+                [(ngModel)]="checkpointLock"
+                [ngModelOptions]="{ standalone: true }"
+                [disabled]="busy()"
+              />
+              <label class="form-check-label" for="checkpointLockCheck" i18n>Seal immediately</label>
+            </div>
+          </div>
+          <div class="col-auto">
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              [disabled]="busy()"
+              (click)="createCheckpoint()"
+              i18n
+            >
+              Create checkpoint
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  }
+
+  @if (revisions().length >= 2) {
+    <div class="card border">
+      <div class="card-header py-2 px-3 d-flex flex-wrap align-items-center gap-2">
+        <span class="fw-semibold small me-auto" i18n>Compare revisions</span>
+        <div class="d-flex align-items-center gap-2">
+          <select
+            class="form-select form-select-sm w-auto"
+            aria-label="From revision"
+            i18n-aria-label
+            [ngModel]="selectedFromId()"
+            (ngModelChange)="selectedFromId.set(+$event)"
+            [ngModelOptions]="{ standalone: true }"
+          >
+            @for (rev of revisions(); track rev.id) {
+              <option [value]="rev.id">r{{ rev.revision_number }}</option>
+            }
+          </select>
+          <span class="small text-muted">&rarr;</span>
+          <select
+            class="form-select form-select-sm w-auto"
+            aria-label="To revision"
+            i18n-aria-label
+            [ngModel]="selectedToId()"
+            (ngModelChange)="selectedToId.set(+$event)"
+            [ngModelOptions]="{ standalone: true }"
+          >
+            @for (rev of revisions(); track rev.id) {
+              <option [value]="rev.id">r{{ rev.revision_number }}</option>
+            }
+          </select>
+          <button
+            type="button"
+            class="btn btn-sm btn-outline-primary"
+            [disabled]="diffLoading() || !selectedFromId() || !selectedToId()"
+            (click)="compareRevisions()"
+            i18n
+          >
+            Compare
+          </button>
+        </div>
+      </div>
+
+      @if (diffLoading()) {
+        <div class="card-body py-3 text-center">
+          <output class="spinner-border spinner-border-sm"></output>
+        </div>
+      } @else if (diff(); as d) {
+        <div class="card-body p-3">
+          @if (d.metadata_changes.length === 0 && !d.content_changed) {
+            <div class="small text-muted fst-italic" i18n>No differences between selected revisions.</div>
+          } @else {
+            @if (d.metadata_changes.length > 0) {
+              <div class="table-responsive mb-2">
+                <table class="table table-sm table-bordered mb-0 small">
+                  <thead>
+                    <tr>
+                      <th i18n>Field</th>
+                      <th>r{{ d.from_revision.revision_number }}</th>
+                      <th>r{{ d.to_revision.revision_number }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    @for (change of d.metadata_changes; track change.field) {
+                      <tr>
+                        <td class="fw-semibold">{{ change.label }}</td>
+                        <td class="text-danger-emphasis text-break">{{ formatDiffValue(change.old) }}</td>
+                        <td class="text-success-emphasis text-break">{{ formatDiffValue(change.new) }}</td>
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              </div>
+            }
+
+            @if (d.content_changed) {
+              <div class="small fw-semibold mb-1">
+                <ng-container i18n>Content diff</ng-container>
+                <span class="badge text-bg-success ms-2">+{{ d.lines_added }}</span>
+                <span class="badge text-bg-danger ms-1">-{{ d.lines_removed }}</span>
+              </div>
+              <pre class="revision-diff-pre border rounded p-2 mb-0 small"><code>@for (line of getDiffLines(); track $index) {<span class="d-block" [class.diff-add]="line.startsWith('+') && !line.startsWith('+++')" [class.diff-del]="line.startsWith('-') && !line.startsWith('---')">{{ line }}</span>}</code></pre>
+            }
+          }
+        </div>
+      }
+    </div>
+  }
+
+  @if (loading()) {
+    <div class="d-flex justify-content-center py-3">
+      <output class="spinner-border spinner-border-sm"></output>
+    </div>
+  } @else if (revisions().length === 0) {
+    <div class="list-group">
+      <div class="list-group-item text-center fst-italic text-muted small" i18n>
+        No revisions recorded yet. Save changes or create a checkpoint to start the revision history.
+      </div>
+    </div>
+  } @else {
+    <ul class="list-group">
+      @for (rev of revisions(); track rev.id) {
+        <li class="list-group-item">
+          <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              <span class="badge text-bg-primary font-monospace">r{{ rev.revision_number }}</span>
+              <span class="badge text-bg-secondary">{{ getChangeTypeLabel(rev.change_type) }}</span>
+              @if (rev.is_locked) {
+                <span
+                  class="badge text-bg-warning d-inline-flex align-items-center gap-1"
+                  [ngbTooltip]="rev.locked_at ? (rev.locked_at | customDate:'short') : ''"
+                >
+                  <pngx-bs-icon name="file-earmark-lock" width=".85em" height=".85em"></pngx-bs-icon>
+                  <span i18n>Sealed</span>
+                </span>
+              }
+              @if (rev.restored_from_revision_number) {
+                <span class="badge text-bg-info">
+                  <ng-container i18n>from</ng-container> r{{ rev.restored_from_revision_number }}
+                </span>
+              }
+              <span class="small text-muted">{{ rev.created_at | customDate:'short' }}</span>
+              <span class="small fst-italic">
+                {{ rev.created_by ? rev.created_by.username : 'System' }}
+              </span>
+            </div>
+
+            <div class="d-flex align-items-center gap-1">
+              <code class="small text-muted me-2" [ngbTooltip]="rev.revision_hash">
+                {{ rev.revision_hash.slice(0, 10) }}
+              </code>
+              @if (revisions().length >= 2) {
+                <button
+                  type="button"
+                  class="btn btn-sm btn-outline-secondary"
+                  (click)="compareWithLatest(rev)"
+                  title="Compare"
+                  i18n-title
+                >
+                  <pngx-bs-icon name="file-earmark-diff" width=".9em" height=".9em"></pngx-bs-icon>
+                </button>
+              }
+              @if (canEdit && !rev.is_locked) {
+                <pngx-confirm-button
+                  buttonClasses="btn btn-sm btn-outline-warning"
+                  iconName="file-earmark-lock"
+                  confirmMessage="Seal this revision and all earlier revisions? Sealed revisions and their file versions cannot be deleted."
+                  i18n-confirmMessage
+                  [disabled]="busy()"
+                  (confirm)="sealRevision(rev)"
+                ></pngx-confirm-button>
+              }
+              @if (canEdit && !revisionLocked && !$first) {
+                <pngx-confirm-button
+                  buttonClasses="btn btn-sm btn-outline-primary"
+                  iconName="arrow-counterclockwise"
+                  confirmMessage="Restore document metadata, content, and file version from this revision?"
+                  i18n-confirmMessage
+                  [disabled]="busy()"
+                  (confirm)="restoreRevision(rev)"
+                ></pngx-confirm-button>
+              }
+            </div>
+          </div>
+
+          @if (rev.comment) {
+            <div class="small mt-1">{{ rev.comment }}</div>
+          }
+
+          <div class="d-flex flex-wrap gap-2 mt-2 small text-muted">
+            @if (rev.snapshot.title) {
+              <span><strong i18n>Title</strong>: {{ rev.snapshot.title }}</span>
+            }
+            @if (rev.snapshot.version_label) {
+              <span><strong i18n>Version</strong>: {{ rev.snapshot.version_label }}</span>
+            }
+            @if (rev.snapshot.checksum) {
+              <span><strong i18n>File</strong>: <code>{{ rev.snapshot.checksum.slice(0, 8) }}</code></span>
+            }
+            @if (rev.snapshot.tags?.length) {
+              <span>{{ rev.snapshot.tags.length }} <ng-container i18n>tag(s)</ng-container></span>
+            }
+          </div>
+        </li>
+      }
+    </ul>
+  }
+</div>

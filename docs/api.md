@@ -242,6 +242,21 @@ Version-aware endpoints:
 - `PATCH /api/documents/{id}/versions/{version_id}/`: updates the `version_label` of a specific version.
 - `DELETE /api/documents/{root_id}/versions/{version_id}/`: deletes a non-root version.
 
+## Document Revisions
+
+Document revisions extend file versions with immutable, SHA-256 hash-chained snapshots of document metadata, tags, custom fields, OCR content, and active file versions.
+
+- `GET /api/documents/{id}/revisions/`: lists revisions for the document (newest first), including full snapshots and hash chain links.
+- `POST /api/documents/{id}/revisions/`: creates a manual checkpoint (`comment`, optional boolean `lock` to immediately seal the revision chain).
+- `GET /api/documents/{id}/revisions/{revision_id}/`: retrieves a single revision.
+- `GET /api/documents/{id}/revisions/diff/?from={id}&to={id}`: compares metadata fields and computes a unified OCR text diff between two revisions (`to` defaults to the latest revision).
+- `POST /api/documents/{id}/revisions/{revision_id}/restore/`: non-destructively restores metadata, OCR content, and/or file version from a target revision by appending a new `restore` revision (optional `comment`, `restore_metadata`, `restore_content`, `restore_file_version`).
+- `POST /api/documents/{id}/revisions/{revision_id}/lock/`: seals the specified revision and all preceding unsealed revisions so they and their referenced file versions cannot be deleted or modified in-place.
+- `POST /api/documents/{id}/revisions/lock/`: seals all revisions and locks the document against modifications and deletion (`revision_locked=true`).
+- `POST /api/documents/{id}/revisions/unlock/`: removes the document-level revision lock (owner or superuser only; previously sealed revisions stay immutable).
+- `GET /api/documents/{id}/revisions/verify/`: verifies sequence continuity, hash chain links, and locked file version references.
+- `PATCH /api/documents/{id}/`: accepts an optional write-only `revision_comment` field recorded on the resulting revision.
+
 ## Permissions
 
 All objects (documents, tags, etc.) allow setting object-level permissions

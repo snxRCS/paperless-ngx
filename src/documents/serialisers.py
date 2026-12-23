@@ -58,6 +58,7 @@ from documents.models import CustomField
 from documents.models import CustomFieldInstance
 from documents.models import Document
 from documents.models import DocumentBarcode
+from documents.models import DocumentRevision
 from documents.models import DocumentType
 from documents.models import MatchingModel
 from documents.models import Note
@@ -987,6 +988,123 @@ class DocumentVersionInfoSerializer(serializers.Serializer[_DocumentVersionInfo]
     is_root = serializers.BooleanField()
 
 
+class DocumentRevisionSerializer(serializers.ModelSerializer[DocumentRevision]):
+    created_by = BasicUserSerializer(read_only=True)
+    locked_by = BasicUserSerializer(read_only=True)
+    restored_from_revision_number = serializers.IntegerField(
+        source="restored_from_revision.revision_number",
+        read_only=True,
+        allow_null=True,
+    )
+
+    class Meta:
+        model = DocumentRevision
+        fields = [
+            "id",
+            "document",
+            "revision_number",
+            "parent_revision",
+            "restored_from_revision",
+            "restored_from_revision_number",
+            "file_version",
+            "change_type",
+            "comment",
+            "snapshot",
+            "previous_hash",
+            "revision_hash",
+            "is_locked",
+            "locked_at",
+            "locked_by",
+            "created_at",
+            "created_by",
+        ]
+        read_only_fields = fields
+
+
+class DocumentRevisionCreateSerializer(serializers.Serializer[dict[str, Any]]):
+    comment = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        default="",
+        max_length=512,
+    )
+    lock = serializers.BooleanField(required=False, default=False)
+
+    def validate_comment(self, value: str) -> str:
+        return value.strip()
+
+
+class DocumentRevisionRestoreSerializer(serializers.Serializer[dict[str, Any]]):
+    comment = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        default="",
+        max_length=512,
+    )
+    restore_metadata = serializers.BooleanField(required=False, default=True)
+    restore_content = serializers.BooleanField(required=False, default=True)
+    restore_file_version = serializers.BooleanField(required=False, default=True)
+
+    def validate_comment(self, value: str) -> str:
+        return value.strip()
+
+
+class DocumentRevisionLockSerializer(serializers.Serializer[dict[str, Any]]):
+    comment = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        default="",
+        max_length=512,
+    )
+
+    def validate_comment(self, value: str) -> str:
+        return value.strip()
+
+
+class DocumentRevisionSummarySerializer(serializers.Serializer[dict[str, Any]]):
+    id = serializers.IntegerField()
+    revision_number = serializers.IntegerField()
+    change_type = serializers.CharField()
+    comment = serializers.CharField(allow_blank=True)
+    created_at = serializers.DateTimeField()
+
+
+class DocumentRevisionMetadataDiffSerializer(serializers.Serializer[dict[str, Any]]):
+    field = serializers.CharField()
+    label = serializers.CharField()
+    old = serializers.JSONField(allow_null=True)
+    new = serializers.JSONField(allow_null=True)
+
+
+class DocumentRevisionDiffSerializer(serializers.Serializer[dict[str, Any]]):
+    from_revision = DocumentRevisionSummarySerializer()
+    to_revision = DocumentRevisionSummarySerializer()
+    metadata_changes = DocumentRevisionMetadataDiffSerializer(many=True)
+    content_changed = serializers.BooleanField()
+    content_diff = serializers.CharField(allow_blank=True)
+    lines_added = serializers.IntegerField()
+    lines_removed = serializers.IntegerField()
+
+
+class DocumentRevisionVerificationErrorSerializer(
+    serializers.Serializer[dict[str, Any]],
+):
+    revision_id = serializers.IntegerField()
+    revision_number = serializers.IntegerField()
+    code = serializers.CharField()
+    detail = serializers.CharField()
+
+
+class DocumentRevisionVerifySerializer(serializers.Serializer[dict[str, Any]]):
+    valid = serializers.BooleanField()
+    revision_count = serializers.IntegerField()
+    locked_count = serializers.IntegerField()
+    document_revision_locked = serializers.BooleanField()
+    head_revision_number = serializers.IntegerField(allow_null=True)
+    head_revision_hash = serializers.CharField(allow_null=True)
+    errors = DocumentRevisionVerificationErrorSerializer(many=True)
+
+
 @extend_schema_serializer(
     deprecate_fields=["created_date"],
 )
@@ -1029,6 +1147,14 @@ class DocumentSerializer(
         write_only=True,
         allow_null=True,
         required=False,
+    )
+
+    revision_comment = serializers.CharField(
+        write_only=True,
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=512,
     )
 
     def get_page_count(self, obj) -> int | None:
@@ -1206,6 +1332,7 @@ class DocumentSerializer(
             remove_ids = hierarchy.with_descendants(inbox_ids) - keep_ids
             validated_data["tags"] = [tag for tag in tags if tag.pk not in remove_ids]
 
+        validated_data.pop("revision_comment", None)
         if settings.AUDIT_LOG_ENABLED:
             with set_actor(self.user):
                 super().update(instance, validated_data)
@@ -1260,8 +1387,10 @@ class DocumentSerializer(
             "mime_type",
             "root_document",
             "versions",
+            "revision_locked",
+            "revision_comment",
         )
-        read_only_fields = ("deleted_at",)
+        read_only_fields = ("deleted_at", "revision_locked")
         list_serializer_class = OwnedObjectListSerializer
 
 
@@ -1684,7 +1813,11 @@ class MergeDocumentsAsVersionsSerializer(DocumentListSerializer):
 
         # Rechecked under row locks during execution in case document state changes.
         selected_documents = list(
-            Document.objects.filter(id__in=documents).only("id", "root_document"),
+            Document.objects.filter(id__in=documents).only(
+                "id",
+                "root_document",
+                "revision_locked",
+            ),
         )
         try:
             bulk_edit.validate_merge_as_versions_state(
